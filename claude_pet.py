@@ -1,0 +1,743 @@
+"""
+Claude Pet v3 - a standalone desktop companion for Lafayette / Precise Technology LLC.
+
+A small pixel-art critter (Claude coral) that floats on top of everything, reacts to
+what Claude Code is doing (via pet_state.txt, written by Claude Code hooks), and can
+wear seasonal THEMES. The first theme is Soccer (FIFA): the pet kicks a ball around
+the desktop. Themes are switchable + toggleable from the right-click menu.
+
+Interactions:
+    left-click   = open / focus the Claude desktop app
+    drag         = move the pet
+    double-click = happy hop
+    right-click  = menu (Theme, preview state, follow Claude, center, quit)
+    Esc          = quit
+
+Run:  python claude_pet.py     (pure standard library, no install)
+"""
+
+import os
+import json
+import math
+import random
+import threading
+import subprocess
+import tkinter as tk
+
+# ---------------------------------------------------------------------------
+SCALE = 4
+TRANSPARENT = "#FE00FE"
+HERE = os.path.dirname(os.path.abspath(__file__))
+STATE_FILE = os.path.join(HERE, "pet_state.txt")
+THEME_FILE = os.path.join(HERE, "theme.txt")
+
+# Claude desktop app AppUserModelID (constant for the Windows Store build).
+CLAUDE_APP = os.environ.get(
+    "CLAUDE_PET_APP_AUMID", r"shell:AppsFolder\Claude_pzs8sxrjxfjjc!Claude")
+CLICK_THRESHOLD = 5
+
+# Notification card: shows Claude's latest response; reply box resumes the chat.
+MESSAGE_FILE = os.path.join(HERE, "pet_message.json")
+
+
+def _find_claude_exe():
+    """Locate claude.exe portably: env override -> latest install -> PATH."""
+    env = os.environ.get("CLAUDE_PET_CLAUDE_EXE")
+    if env and os.path.exists(env):
+        return env
+    base = os.path.join(os.environ.get("APPDATA", ""), "Claude", "claude-code")
+    if os.path.isdir(base):
+        cands = [os.path.join(base, d, "claude.exe") for d in os.listdir(base)]
+        cands = [c for c in cands if os.path.exists(c)]
+        if cands:
+            return max(cands, key=os.path.getmtime)
+    from shutil import which
+    return which("claude") or "claude"
+
+
+CLAUDE_EXE = _find_claude_exe()
+PROJECT_DIR = os.environ.get("CLAUDE_PET_PROJECT_DIR", os.path.expanduser("~"))
+CARD_BG = "#1E1E24"
+CARD_FG = "#ECECEC"
+CARD_SUB = "#B7B7BE"
+CARD_BORDER = "#3A3A42"
+CARD_W = 300
+COLLAPSE_CHARS = 90
+
+C = {
+    "O": "#D97757", "L": "#E8997B", "D": "#A8492B",
+    "E": "#2B1A12", "W": "#F4E4DC", "RED": "#C0392B", "DOT": "#D97757",
+}
+
+BODY = [
+    "................",
+    "...DDDDDDDDDD...",
+    "..DLLLLLLLLLLD..",
+    "..DOOOOOOOOOOD..",
+    "OODOOOOOOOOOODOO",
+    "OODOOOOOOOOOODOO",
+    "..DOOOOOOOOOOD..",
+    "..DOOOOOOOOOOD..",
+    "..DOOOOOOOOOOD..",
+    "..DOOOOOOOOOOD..",
+    "..DOOOOOOOOOOD..",
+    "..DDDDDDDDDDDD..",
+]
+GRID_W, GRID_H = 16, 12
+LEG_COLS = (3, 6, 9, 12)
+EYE_L, EYE_R = 5, 9
+FOOT_ROW = 14          # sprite row the feet rest on (for ball alignment)
+
+VALID_STATES = (
+    "idle", "running-right", "running-left", "waving", "jumping",
+    "failed", "waiting", "running", "review", "auto",
+)
+THEMES = ("none", "soccer")
+BALL_CELLS = 6
+
+
+# ---------------------------------------------------------------------------
+class Ball:
+    """A soccer ball in its own transparent always-on-top window."""
+
+    def __init__(self, root, ground_top):
+        self.root = root
+        self.w = BALL_CELLS * SCALE
+        self.win = tk.Toplevel(root)
+        self.win.overrideredirect(True)
+        self.win.attributes("-topmost", True)
+        self.win.config(bg=TRANSPARENT)
+        try:
+            self.win.attributes("-transparentcolor", TRANSPARENT)
+        except tk.TclError:
+            pass
+        self.canvas = tk.Canvas(self.win, width=self.w, height=self.w,
+                                bg=TRANSPARENT, highlightthickness=0, bd=0)
+        self.canvas.pack()
+        self.ground = ground_top
+        self.x = float(root.winfo_screenwidth() // 2)
+        self.y = float(ground_top)
+        self.vx = 0.0
+        self.vy = 0.0
+        self._place()
+        self.draw()
+
+    def _place(self):
+        self.win.geometry(f"{self.w}x{self.w}+{int(self.x)}+{int(self.y)}")
+
+    def kick(self, vx, vy):
+        self.vx, self.vy = vx, vy
+
+    def moving(self):
+        return abs(self.vx) > 0.6 or abs(self.vy) > 0.6 or self.y < self.ground - 1
+
+    def update(self):
+        sw = self.root.winfo_screenwidth()
+        self.vy += 1.3                              # gravity
+        self.x += self.vx
+        self.y += self.vy
+        if self.y >= self.ground:                   # hit the floor
+            self.y = self.ground
+            self.vy = -self.vy * 0.45 if abs(self.vy) > 2 else 0.0
+            self.vx *= 0.90                          # rolling friction
+        if self.x < 0:
+            self.x, self.vx = 0.0, -self.vx * 0.6
+        elif self.x > sw - self.w:
+            self.x, self.vx = float(sw - self.w), -self.vx * 0.6
+        if abs(self.vx) < 0.2:
+            self.vx = 0.0
+        self._place()
+        self.draw()
+
+    def draw(self):
+        self.canvas.delete("all")
+        r = self.w
+        s = SCALE
+        cx = cy = r / 2.0
+        self.canvas.create_oval(2, 2, r - 2, r - 2, fill="#FFFFFF", outline="#2A2A2A")
+        self.canvas.create_polygon(
+            cx, cy - 1.7 * s, cx + 1.5 * s, cy - 0.5 * s, cx + 0.95 * s, cy + 1.2 * s,
+            cx - 0.95 * s, cy + 1.2 * s, cx - 1.5 * s, cy - 0.5 * s,
+            fill="#222222", outline="")
+        self.canvas.create_oval(cx + 1.2 * s, cy - 1.9 * s, cx + 2.1 * s, cy - 1.0 * s,
+                                fill="#222222", outline="")
+        self.canvas.create_oval(cx - 2.1 * s, cy - 1.9 * s, cx - 1.2 * s, cy - 1.0 * s,
+                                fill="#222222", outline="")
+
+    def destroy(self):
+        try:
+            self.win.destroy()
+        except tk.TclError:
+            pass
+
+
+# ---------------------------------------------------------------------------
+class NotificationCard:
+    """A toast under the pet: title + Claude's reply, with an inline reply box.
+
+    Clicking the body opens the Claude app. Typing in the reply box resumes the
+    same conversation headlessly (claude -p -r <session_id>) and shows the answer.
+    """
+
+    def __init__(self, root):
+        self.root = root
+        self.title = ""
+        self.text = ""
+        self.session_id = ""
+        self.expanded = False
+        self.busy = False
+        self.visible = False
+
+        self.win = tk.Toplevel(root)
+        self.win.overrideredirect(True)
+        self.win.attributes("-topmost", True)
+        self.win.configure(bg=CARD_BORDER)
+        self.frame = tk.Frame(self.win, bg=CARD_BG, bd=0,
+                              highlightbackground=CARD_BORDER, highlightthickness=1)
+        self.frame.pack(fill="both", expand=True, padx=1, pady=1)
+
+        top = tk.Frame(self.frame, bg=CARD_BG)
+        top.pack(fill="x", padx=10, pady=(8, 0))
+        self.close_btn = tk.Label(top, text="✕", bg=CARD_BG, fg=CARD_SUB,
+                                  cursor="hand2", font=("Segoe UI", 9))
+        self.close_btn.pack(side="left")
+        self.close_btn.bind("<Button-1>", lambda e: self.hide())
+        self.status = tk.Label(top, text="", bg=CARD_BG, fg="#2ECC71",
+                               font=("Segoe UI", 11, "bold"))
+        self.status.pack(side="right")
+        self.title_lbl = tk.Label(top, text="", bg=CARD_BG, fg=CARD_FG,
+                                  font=("Segoe UI", 10, "bold"), anchor="w",
+                                  justify="left", cursor="hand2", wraplength=CARD_W - 70)
+        self.title_lbl.pack(side="left", padx=(8, 8))
+
+        self.msg_lbl = tk.Label(self.frame, text="", bg=CARD_BG, fg=CARD_SUB,
+                                font=("Segoe UI", 9), anchor="w", justify="left",
+                                wraplength=CARD_W - 24, cursor="hand2")
+        self.msg_lbl.pack(fill="x", padx=12, pady=(2, 6))
+
+        for w in (self.title_lbl, self.msg_lbl):
+            w.bind("<Button-1>", self.on_body_click)
+
+        reply_row = tk.Frame(self.frame, bg=CARD_BG)
+        reply_row.pack(fill="x", padx=10, pady=(0, 9))
+        self.entry = tk.Entry(reply_row, bg="#2A2A31", fg=CARD_FG,
+                              insertbackground=CARD_FG, relief="flat",
+                              font=("Segoe UI", 9))
+        self.entry.pack(side="left", fill="x", expand=True, ipady=4, padx=(0, 6))
+        self.entry.insert(0, "Reply")
+        self.entry.bind("<FocusIn>", self._clear_placeholder)
+        self.entry.bind("<Return>", lambda e: self.send())
+        self.reply_btn = tk.Label(reply_row, text="Reply", bg="#34343C", fg=CARD_FG,
+                                  cursor="hand2", font=("Segoe UI", 9), padx=12, pady=5)
+        self.reply_btn.pack(side="right")
+        self.reply_btn.bind("<Button-1>", lambda e: self.send())
+
+        self.win.withdraw()
+
+    # -- helpers ------------------------------------------------------------
+    def _clear_placeholder(self, _e):
+        if self.entry.get() == "Reply":
+            self.entry.delete(0, "end")
+
+    def _shown_text(self):
+        t = " ".join(self.text.split())
+        if not self.expanded and len(t) > COLLAPSE_CHARS:
+            return t[:COLLAPSE_CHARS].rstrip() + "…"
+        return self.text if self.expanded else t
+
+    def render(self):
+        self.title_lbl.config(text=self.title or "Claude")
+        self.msg_lbl.config(text=self._shown_text())
+        self.status.config(text=("⟳" if self.busy else "✓"),
+                           fg=("#B7B7BE" if self.busy else "#2ECC71"))
+
+    def show(self, title, text, session_id):
+        self.title, self.text, self.session_id = title, text, session_id
+        self.expanded = False
+        self.busy = False
+        self.visible = True
+        self.render()
+        self.win.deiconify()
+        self.win.lift()
+
+    def hide(self):
+        self.visible = False
+        self.win.withdraw()
+
+    def on_body_click(self, _e):
+        # expand on first click; a second click opens the app
+        if not self.expanded:
+            self.expanded = True
+            self.render()
+        else:
+            try:
+                subprocess.Popen(["explorer.exe", CLAUDE_APP])
+            except Exception:
+                pass
+
+    def place_under(self, x, y):
+        sw = self.root.winfo_screenwidth()
+        cx = min(max(0, x), sw - CARD_W)
+        self.win.geometry(f"{CARD_W}x{self.win.winfo_reqheight()}+{int(cx)}+{int(y)}")
+
+    # -- reply --------------------------------------------------------------
+    def send(self):
+        if self.busy:
+            return
+        text = self.entry.get().strip()
+        if not text or text == "Reply" or not self.session_id:
+            return
+        self.entry.delete(0, "end")
+        self.busy = True
+        self.text = "Sending: " + text
+        self.render()
+        threading.Thread(target=self._run_reply, args=(text, self.session_id),
+                         daemon=True).start()
+
+    def _run_reply(self, text, session_id):
+        try:
+            proc = subprocess.run(
+                [CLAUDE_EXE, "-p", "-r", session_id, text],
+                capture_output=True, text=True, cwd=PROJECT_DIR, timeout=300,
+            )
+            resp = (proc.stdout or "").strip() or (proc.stderr or "").strip() or "(no response)"
+        except Exception as exc:
+            resp = "Reply failed: " + str(exc)
+        self.root.after(0, lambda: self._reply_done(resp))
+
+    def _reply_done(self, resp):
+        self.busy = False
+        self.text = resp
+        self.expanded = False
+        self.render()
+        self.win.lift()
+
+
+# ---------------------------------------------------------------------------
+class ClaudePet:
+    def __init__(self):
+        self.root = tk.Tk()
+        self.root.overrideredirect(True)
+        self.root.attributes("-topmost", True)
+        self.root.config(bg=TRANSPARENT)
+        try:
+            self.root.attributes("-transparentcolor", TRANSPARENT)
+        except tk.TclError:
+            pass
+
+        self.top_pad = 7 * SCALE
+        self.win_w = (GRID_W + 4) * SCALE
+        self.win_h = (GRID_H + 12) * SCALE
+        self.canvas = tk.Canvas(self.root, width=self.win_w, height=self.win_h,
+                                bg=TRANSPARENT, highlightthickness=0, bd=0)
+        self.canvas.pack()
+
+        sw, sh = self.root.winfo_screenwidth(), self.root.winfo_screenheight()
+        self.x = sw - self.win_w - 60
+        self.y = sh - self.win_h - 80
+        self._place()
+
+        self.t = 0
+        self.state = "idle"
+        self.forced = None
+        self.auto_timer = random.randint(25, 60)
+        self.auto_dir = 1
+        self.facing = 1
+        self.blink_until = 0
+        self.next_blink = 20
+        self.happy_until = 0
+        self.kick_until = 0
+        self.kick_cd = 0
+        self.dragging = False
+        self.drag_dx = self.drag_dy = 0
+        self._moved = False
+        self._press_xy = (0, 0)
+        self.file_poll = 0
+        self.file_mtime = None
+        self.msg_poll = 0
+        try:
+            self.msg_mtime = os.path.getmtime(MESSAGE_FILE)
+        except OSError:
+            self.msg_mtime = None
+
+        self.theme = self.load_theme()
+        self.ball = None
+        self.card = NotificationCard(self.root)
+
+        self.canvas.bind("<ButtonPress-1>", self.on_press)
+        self.canvas.bind("<B1-Motion>", self.on_drag)
+        self.canvas.bind("<ButtonRelease-1>", self.on_release)
+        self.canvas.bind("<Double-Button-1>", lambda e: setattr(self, "happy_until", self.t + 9))
+        self.canvas.bind("<Button-3>", self.on_menu)
+        self.root.bind("<Escape>", lambda e: self.root.destroy())
+
+        self.menu = tk.Menu(self.root, tearoff=0)
+        self.menu.add_command(label="Claude Pet", state="disabled")
+        self.menu.add_separator()
+        theme_menu = tk.Menu(self.menu, tearoff=0)
+        theme_menu.add_command(label="Soccer  (FIFA) ⚽", command=lambda: self.set_theme("soccer"))
+        theme_menu.add_command(label="None (turn theme off)", command=lambda: self.set_theme("none"))
+        self.menu.add_cascade(label="Theme", menu=theme_menu)
+        preview = tk.Menu(self.menu, tearoff=0)
+        for s in ("idle", "waiting", "running", "review", "waving",
+                  "jumping", "running-right", "running-left", "failed"):
+            preview.add_command(label=s, command=lambda v=s: self.set_state(v))
+        self.menu.add_cascade(label="Preview state", menu=preview)
+        self.menu.add_command(label="Follow Claude (auto)", command=lambda: self.set_state("auto"))
+        self.menu.add_separator()
+        self.menu.add_command(label="Show last message", command=self.show_last_message)
+        self.menu.add_command(label="Center on screen", command=self.center)
+        self.menu.add_command(label="Quit", command=self.root.destroy)
+
+        if self.theme == "soccer":
+            self.ball = Ball(self.root, self.foot_line() - BALL_CELLS * SCALE)
+
+        self.draw()
+        self.loop()
+
+    # -- window helpers -----------------------------------------------------
+    def _place(self):
+        self.root.geometry(f"{self.win_w}x{self.win_h}+{int(self.x)}+{int(self.y)}")
+
+    def foot_line(self):
+        return self.y + self.top_pad + FOOT_ROW * SCALE
+
+    def center(self):
+        sw, sh = self.root.winfo_screenwidth(), self.root.winfo_screenheight()
+        self.x, self.y = (sw - self.win_w) // 2, (sh - self.win_h) // 2
+        self._place()
+
+    def show_last_message(self):
+        try:
+            with open(MESSAGE_FILE, "r", encoding="utf-8") as fh:
+                m = json.load(fh)
+            self.card.show(m.get("title", "Claude"), m.get("text", ""),
+                           m.get("session_id", ""))
+        except (OSError, ValueError):
+            pass
+
+    def set_state(self, s):
+        self.forced = None if s == "auto" else (s if s in VALID_STATES else self.forced)
+
+    # -- theme --------------------------------------------------------------
+    def load_theme(self):
+        try:
+            with open(THEME_FILE, "r", encoding="utf-8") as fh:
+                v = fh.read().strip().lower()
+            if v in THEMES:
+                return v
+        except OSError:
+            pass
+        self.save_theme("soccer")     # default ON for FIFA season
+        return "soccer"
+
+    def save_theme(self, name):
+        try:
+            with open(THEME_FILE, "w", encoding="utf-8") as fh:
+                fh.write(name)
+        except OSError:
+            pass
+
+    def set_theme(self, name):
+        if name not in THEMES:
+            return
+        self.theme = name
+        self.save_theme(name)
+        if name == "soccer":
+            if not self.ball:
+                self.ball = Ball(self.root, self.foot_line() - BALL_CELLS * SCALE)
+        else:
+            if self.ball:
+                self.ball.destroy()
+                self.ball = None
+
+    # -- pixel drawing ------------------------------------------------------
+    def px(self, ox, oy, c, r, color, w=1, h=1):
+        x0, y0 = ox + c * SCALE, oy + r * SCALE
+        self.canvas.create_rectangle(x0, y0, x0 + w * SCALE, y0 + h * SCALE,
+                                     fill=color, outline=color)
+
+    def draw_body(self, ox, oy):
+        for r, line in enumerate(BODY):
+            for c, ch in enumerate(line):
+                col = C.get(ch)
+                if col:
+                    self.px(ox, oy, c, r, col)
+
+    def draw_legs(self, ox, oy, offsets, drop=0):
+        for i, base in enumerate(LEG_COLS):
+            c = base + offsets[i]
+            self.px(ox, oy, c, 12 + drop, C["O"])
+            self.px(ox, oy, c, 13 + drop, C["D"])
+
+    def draw_kick_leg(self, ox, oy, facing):
+        # one leg thrusts toward the ball
+        if facing > 0:
+            self.px(ox, oy, 13, 12, C["O"]); self.px(ox, oy, 14, 12, C["O"])
+            self.px(ox, oy, 15, 13, C["D"])
+        else:
+            self.px(ox, oy, 2, 12, C["O"]); self.px(ox, oy, 1, 12, C["O"])
+            self.px(ox, oy, 0, 13, C["D"])
+
+    def draw_eye(self, ox, oy, ex, dx, dy, blink, sad):
+        c, r = ex + dx, 4 + dy
+        if blink:
+            self.px(ox, oy, c, 5, C["D"], w=2); return
+        if sad:
+            self.px(ox, oy, c, 5, C["E"], w=2); return
+        self.px(ox, oy, c, r, C["E"], w=2, h=2)
+        self.px(ox, oy, c + 1, r, C["W"])
+
+    def draw_arm_up(self, ox, oy, lift):
+        self.px(ox, oy, 14, 4 - lift, C["O"])
+        self.px(ox, oy, 14, 5 - lift, C["O"])
+        self.px(ox, oy, 15, 3 - lift, C["O"])
+
+    def bubble(self, ox, oy, text, color):
+        cx = ox + (GRID_W // 2) * SCALE
+        self.canvas.create_text(cx, oy - 3 * SCALE, text=text, fill=color,
+                                font=("Segoe UI", max(9, SCALE * 3), "bold"))
+
+    # -- per-state frame ----------------------------------------------------
+    def frame(self):
+        t = self.t
+        f = {"bob": 0, "legs": (0, 0, 0, 0), "drop": 0, "dx": 0, "dy": 0,
+             "blink": t < self.blink_until, "sad": False, "arm": None,
+             "bubble": None, "shake": 0, "move": 0, "kick": 0}
+        s = self.state
+        if s == "idle":
+            f["bob"] = int((math.sin(t * 0.18) + 1) * 1.0)
+        elif s == "waiting":
+            f["bob"] = int((math.sin(t * 0.10) + 1) * 0.8)
+            f["dx"] = (-1, 0, 1, 0)[(t // 6) % 4]
+            if (t // 10) % 3 == 0:
+                f["bubble"] = ("...", C["L"])
+        elif s == "running":
+            f["bob"] = int((math.sin(t * 0.5) + 1) * 1.0)
+            f["legs"] = (0, 1, 0, 1) if (t // 2) % 2 else (1, 0, 1, 0)
+            f["dy"] = 1
+            f["bubble"] = (("·", "··", "···")[(t // 3) % 3], C["DOT"])
+        elif s == "review":
+            f["bob"] = int((math.sin(t * 0.12) + 1) * 0.8)
+            f["dx"] = (-1, -1, 1, 1)[(t // 6) % 4]
+            f["dy"] = 1
+            f["bubble"] = ("?", C["O"])
+        elif s == "waving":
+            f["arm"] = (0, 1, 2, 1)[(t // 3) % 4]
+        elif s == "jumping":
+            arc = (0, -3, -5, -3, 0)[(t // 2) % 5]
+            f["bob"] = arc
+            if arc <= -4:
+                f["legs"] = (1, 1, -1, -1)
+        elif s == "running-right":
+            f["move"] = 3
+            f["legs"] = (0, 1, 0, 1) if (t // 2) % 2 else (1, 0, 1, 0)
+            f["dx"] = 1
+            f["bob"] = int(abs(math.sin(t * 0.6)) * 2)
+        elif s == "running-left":
+            f["move"] = -3
+            f["legs"] = (1, 0, 1, 0) if (t // 2) % 2 else (0, 1, 0, 1)
+            f["dx"] = -1
+            f["bob"] = int(abs(math.sin(t * 0.6)) * 2)
+        elif s == "failed":
+            f["drop"] = 1; f["bob"] = 2; f["sad"] = True
+            f["shake"] = (1, -1)[(t // 2) % 2] if t % 8 < 4 else 0
+            f["bubble"] = ("✕", C["RED"])
+
+        if self.t < self.kick_until:
+            f["kick"] = self.facing
+            f["dx"] = self.facing
+        if self.t < self.happy_until:
+            f["bob"] = -3
+            f["bubble"] = ("♡", C["O"])
+        return f
+
+    # -- main loop ----------------------------------------------------------
+    def loop(self):
+        self.t += 1
+        self.poll_state_file()
+        self.poll_message_file()
+        if self.kick_cd > 0:
+            self.kick_cd -= 1
+
+        if not self.dragging:
+            if self.t >= self.next_blink and self.blink_until < self.t:
+                self.blink_until = self.t + 2
+                self.next_blink = self.t + random.randint(15, 55)
+
+            if self.forced:
+                self.state = self.forced
+            elif self.theme == "soccer" and self.ball is not None:
+                self.soccer_ai()
+            else:
+                self.autonomous()
+
+            fr = self.frame()
+            if fr["move"]:
+                self.x += fr["move"]
+                sw = self.root.winfo_screenwidth()
+                if self.x < 0:
+                    self.x = 0
+                    self.auto_dir = 1
+                elif self.x > sw - self.win_w:
+                    self.x = sw - self.win_w
+                    self.auto_dir = -1
+                self._place()
+
+        if self.theme == "soccer" and self.ball is not None:
+            self.ball.ground = self.foot_line() - self.ball.w
+            self.ball.update()
+
+        if self.card.visible:
+            self.position_card()
+
+        self.draw()
+        self.root.after(110, self.loop)
+
+    def position_card(self):
+        ch = self.card.win.winfo_reqheight()
+        sh = self.root.winfo_screenheight()
+        cx = self.x + self.win_w // 2 - CARD_W + 40
+        cy = self.y + self.win_h - 6
+        if cy + ch > sh - 40:                 # not enough room below -> go above
+            cy = self.y - ch + 10
+        self.card.place_under(cx, cy)
+
+    def poll_message_file(self):
+        self.msg_poll += 1
+        if self.msg_poll < 9:
+            return
+        self.msg_poll = 0
+        try:
+            mtime = os.path.getmtime(MESSAGE_FILE)
+            if mtime == self.msg_mtime:
+                return
+            self.msg_mtime = mtime
+            with open(MESSAGE_FILE, "r", encoding="utf-8") as fh:
+                m = json.load(fh)
+            if self.card.busy:          # don't clobber a reply in progress
+                return
+            self.card.show(m.get("title", "Claude"), m.get("text", ""),
+                           m.get("session_id", ""))
+        except (OSError, ValueError):
+            pass
+
+    def autonomous(self):
+        self.auto_timer -= 1
+        if self.auto_timer <= 0:
+            roll = random.random()
+            if roll < 0.45:
+                self.state, self.auto_timer = "idle", random.randint(25, 55)
+            elif roll < 0.65:
+                self.state, self.auto_timer = "waiting", random.randint(20, 45)
+            elif roll < 0.80:
+                self.state, self.auto_timer = "waving", 12
+            else:
+                self.auto_dir = random.choice((-1, 1))
+                self.state = "running-right" if self.auto_dir > 0 else "running-left"
+                self.auto_timer = random.randint(12, 30)
+        if self.state in ("running-right", "running-left"):
+            self.state = "running-right" if self.auto_dir > 0 else "running-left"
+
+    def soccer_ai(self):
+        pet_cx = self.x + self.win_w / 2.0
+        ball_cx = self.ball.x + self.ball.w / 2.0
+        dx = ball_cx - pet_cx
+        if self.ball.moving():
+            self.state = "idle"            # watch it roll
+            return
+        if dx > 26:
+            self.auto_dir = 1; self.facing = 1
+            self.state = "running-right"
+        elif dx < -26:
+            self.auto_dir = -1; self.facing = -1
+            self.state = "running-left"
+        else:
+            if self.kick_cd <= 0:
+                self.do_kick(1 if dx >= 0 else -1)
+            else:
+                self.state = "idle"
+
+    def do_kick(self, direction):
+        self.facing = direction
+        self.kick_until = self.t + 5
+        self.kick_cd = 24
+        self.state = "idle"
+        self.ball.kick(direction * (12 + random.randint(0, 5)), -9)
+
+    def poll_state_file(self):
+        self.file_poll += 1
+        if self.file_poll < 9:
+            return
+        self.file_poll = 0
+        try:
+            mtime = os.path.getmtime(STATE_FILE)
+            if mtime == self.file_mtime:
+                return
+            self.file_mtime = mtime
+            with open(STATE_FILE, "r", encoding="utf-8") as fh:
+                val = fh.read().strip().lower()
+            if val in VALID_STATES:
+                self.set_state(val)
+            elif val in ("", "auto"):
+                self.forced = None
+        except OSError:
+            pass
+
+    # -- render -------------------------------------------------------------
+    def draw(self):
+        self.canvas.delete("all")
+        fr = self.frame()
+        ox = (self.win_w - GRID_W * SCALE) // 2 + fr["shake"] * SCALE
+        oy = self.top_pad + fr["bob"] * SCALE
+        self.draw_legs(ox, oy, fr["legs"], drop=fr["drop"])
+        if fr["kick"]:
+            self.draw_kick_leg(ox, oy, fr["kick"])
+        self.draw_body(ox, oy)
+        if fr["arm"] is not None:
+            self.draw_arm_up(ox, oy, fr["arm"])
+        self.draw_eye(ox, oy, EYE_L, fr["dx"], fr["dy"], fr["blink"], fr["sad"])
+        self.draw_eye(ox, oy, EYE_R, fr["dx"], fr["dy"], fr["blink"], fr["sad"])
+        if fr["bubble"]:
+            self.bubble(ox, oy, fr["bubble"][0], fr["bubble"][1])
+
+    # -- interactions -------------------------------------------------------
+    def on_press(self, e):
+        self.dragging = True
+        self.drag_dx, self.drag_dy = e.x, e.y
+        self._press_xy = (self.root.winfo_pointerx(), self.root.winfo_pointery())
+        self._moved = False
+
+    def on_drag(self, e):
+        if self.dragging:
+            px, py = self.root.winfo_pointerx(), self.root.winfo_pointery()
+            if (abs(px - self._press_xy[0]) > CLICK_THRESHOLD or
+                    abs(py - self._press_xy[1]) > CLICK_THRESHOLD):
+                self._moved = True
+            self.x = px - self.drag_dx
+            self.y = py - self.drag_dy
+            self._place()
+
+    def on_release(self, e):
+        self.dragging = False
+        if not self._moved:
+            self.open_claude()
+
+    def open_claude(self):
+        try:
+            subprocess.Popen(["explorer.exe", CLAUDE_APP])
+        except Exception:
+            pass
+
+    def on_menu(self, e):
+        try:
+            self.menu.tk_popup(e.x_root, e.y_root)
+        finally:
+            self.menu.grab_release()
+
+    def run(self):
+        self.root.mainloop()
+
+
+if __name__ == "__main__":
+    ClaudePet().run()

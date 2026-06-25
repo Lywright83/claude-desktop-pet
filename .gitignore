@@ -1,0 +1,16 @@
+# Runtime state (per-user, generated)
+pet_state.txt
+pet_message.json
+theme.txt
+
+# Generated assets / launcher (created by setup.ps1)
+claude_pet.ico
+Wake Claude Pet.vbs
+
+# Python
+__pycache__/
+*.pyc
+
+# OS
+Thumbs.db
+desktop.ini
