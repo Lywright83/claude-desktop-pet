@@ -1,5 +1,5 @@
 """
-Claude Pet v3 - a standalone desktop companion for Lafayette / Precise Technology LLC.
+Claude Desktop Pet - a standalone Windows desktop companion.
 
 A small pixel-art critter (Claude coral) that floats on top of everything, reacts to
 what Claude Code is doing (via pet_state.txt, written by Claude Code hooks), and can
