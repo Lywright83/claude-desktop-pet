@@ -15,7 +15,11 @@ desktop app isn't available).
 ## Features
 - 🐾 Floating, always-on-top pixel critter — drag it anywhere
 - 🔄 Reacts to Claude Code via hooks: **review · running · waiting · idle**
-- 💬 Notification card with the last response + **inline reply** (resumes the same chat)
+- 💬 Notification card with the last response + **live inline reply** — a persistent
+  two-way chat with Claude, not a one-shot (collapse/hide controls included)
+- 🟢 **Approval green-dot** (opt-in): when Claude needs permission, a dot appears over
+  the pet — click **Allow / Decline** to decide without switching to the terminal
+- 🎨 Animated **skin packs** (drop GIF mascots in `skins/`) — the coral critter is default
 - ⚽ Seasonal **themes** (soccer included; easy to add more)
 - 🖱️ Left-click opens the Claude app · double-click for a happy hop · right-click menu
 - 🚀 One-click launch (Desktop + Start Menu shortcuts), silent — no console window
@@ -57,9 +61,30 @@ Hooks map session events to the pet:
 | `Notification` | waiting |
 | `Stop` | idle + populate the notification card |
 
-The notification card's **Reply** box resumes the same conversation headlessly
-(`claude -p -r <session_id>`) and shows the answer — works best when the chat window is
-closed (Claude Code has no API to inject into a *live* session).
+The notification card's **Reply** box opens a *live* conversation: the pet spawns a
+persistent `claude` streaming session (`--input-format stream-json --output-format
+stream-json`) bound to your chat, so replies keep context across turns instead of being
+one-shot queries. If the live session can't start it falls back to `claude -p -r`.
+
+## Approval green-dot (opt-in)
+Enable Codex-style approvals so you never miss a permission prompt while looking at the pet:
+
+```powershell
+python install_hooks.py --approvals
+```
+
+When Claude is about to use a risky tool (Bash / Write / Edit / MCP / WebFetch), a green dot
+appears above the pet. Click it → **Allow / Decline** → the choice is sent straight back to
+Claude Code as the permission decision. It waits for your click up to
+`CLAUDE_PET_APPROVAL_TIMEOUT` seconds (default **300**), then falls back to the normal
+terminal prompt so the agent never hangs. **Note:** the gate is per-machine (global hooks),
+so if you run several Claude Code sessions at once, only the most recent prompt shows on the
+pet — keep the timeout modest unless you run a single interactive session.
+
+## Skins
+Drop animated GIF mascot packs in `skins/<name>/gif/<state>.gif` (192×208 frames), or point
+`CLAUDE_PET_SKINS_DIR` at your packs root, then right-click → **Skin**. The built-in coral
+critter is the default; skins are entirely optional.
 
 ## Themes
 Right-click → **Theme**. `soccer` drops a ball the pet kicks around between tasks; `none`
@@ -68,7 +93,8 @@ hearts) is a small, self-contained change — PRs welcome.
 
 ## Configuration
 Top of `claude_pet.py`: `SCALE` (size), `C` (colors). Environment overrides:
-`CLAUDE_PET_CLAUDE_EXE`, `CLAUDE_PET_PROJECT_DIR`, `CLAUDE_PET_APP_AUMID`.
+`CLAUDE_PET_CLAUDE_EXE`, `CLAUDE_PET_PROJECT_DIR`, `CLAUDE_PET_APP_AUMID`,
+`CLAUDE_PET_SKINS_DIR` (skin packs root), `CLAUDE_PET_APPROVAL_TIMEOUT` (approval wait, sec).
 
 ## Uninstall
 ```powershell

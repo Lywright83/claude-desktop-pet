@@ -14,11 +14,14 @@ SETTINGS = os.path.join(os.path.expanduser("~"), ".claude", "settings.json")
 PY = sys.executable or "python"
 
 
-def cmd(script, arg=""):
+def cmd(script, arg="", timeout=None):
     c = '"%s" "%s"' % (PY, os.path.join(HERE, script))
     if arg:
         c += " " + arg
-    return {"type": "command", "command": c}
+    d = {"type": "command", "command": c}
+    if timeout is not None:
+        d["timeout"] = timeout
+    return d
 
 
 def main():
@@ -32,9 +35,24 @@ def main():
         except (ValueError, OSError):
             cfg = {}
 
+    # Approval green-dot is OPT-IN (pass --approvals). It gates risky tools with
+    # a blocking PreToolUse hook; with multiple concurrent Claude Code sessions
+    # sharing one pet it can stall a session whose request is superseded, so it
+    # is off by default. The per-hook timeout (600s) plus pet_approve.py's own
+    # CLAUDE_PET_APPROVAL_TIMEOUT (default 300s) guarantee it falls back to the
+    # normal prompt instead of hanging.
+    approvals = "--approvals" in sys.argv
+    pre = []
+    if approvals:
+        pre.append({
+            "matcher": "Bash|Write|Edit|MultiEdit|NotebookEdit|WebFetch|mcp__.*",
+            "hooks": [cmd("pet_approve.py", timeout=600)],
+        })
+    pre.append({"matcher": "*", "hooks": [cmd("set_pet_state.py", "running")]})
+
     cfg["hooks"] = {
         "UserPromptSubmit": [{"hooks": [cmd("set_pet_state.py", "review")]}],
-        "PreToolUse": [{"matcher": "*", "hooks": [cmd("set_pet_state.py", "running")]}],
+        "PreToolUse": pre,
         "PostToolUse": [{"matcher": "*", "hooks": [cmd("set_pet_state.py", "running")]}],
         "Notification": [{"hooks": [cmd("set_pet_state.py", "waiting")]}],
         "Stop": [{"hooks": [cmd("set_pet_state.py", "auto"), cmd("pet_notify.py")]}],
@@ -43,6 +61,7 @@ def main():
     with open(SETTINGS, "w", encoding="utf-8") as fh:
         json.dump(cfg, fh, indent=2, ensure_ascii=False)
     print("Wired Claude Code hooks ->", SETTINGS)
+    print("Approval green-dot:", "ENABLED (--approvals)" if approvals else "off (run with --approvals to enable)")
     if os.path.exists(SETTINGS + ".petbak"):
         print("Backup saved ->", SETTINGS + ".petbak")
 

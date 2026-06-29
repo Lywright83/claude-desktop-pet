@@ -31,10 +31,12 @@ shortcuts, and wires the pet into Claude Code's global hooks
 ## How it works
 | Piece | Role |
 |---|---|
-| `claude_pet.py` | The pet: pixel sprite, 9 animation states, themes, notification card, reply box |
+| `claude_pet.py` | The pet: pixel sprite, 9 animation states, themes, skins, notification card, reply box, approval dot |
+| `pet_session.py` | Persistent `claude` streaming session powering the card's live reply box |
 | `set_pet_state.py` | Hooks call this to set the current state (writes `pet_state.txt`) |
 | `pet_notify.py` | Stop hook calls this to write the last response → `pet_message.json` (the card) |
-| `install_hooks.py` / `uninstall_hooks.py` | Wire/unwire the global Claude Code hooks |
+| `pet_approve.py` | Opt-in PreToolUse hook for the approval green-dot (writes `pet_approval.json`, blocks for the click) |
+| `install_hooks.py` / `uninstall_hooks.py` | Wire/unwire the global Claude Code hooks (`--approvals` enables the gate) |
 | `setup.ps1` / `uninstall.ps1` | Installer / uninstaller |
 | `make_icon.py` | Generates `claude_pet.ico` from the sprite (no Pillow needed) |
 
@@ -42,9 +44,20 @@ shortcuts, and wires the pet into Claude Code's global hooks
 Notification→waiting, Stop→auto + populate the notification card.
 
 **Notification card:** shows the conversation title + last response with a green check.
-The inline Reply box resumes the same conversation headlessly
-(`claude -p -r <session_id> "<text>"`) and shows the answer — best when the chat window
-is closed (Claude Code has no API to inject into a *live* session).
+The inline Reply box opens a **live** conversation — `pet_session.py` spawns a persistent
+`claude --input-format stream-json --output-format stream-json` child bound to the chat, so
+replies keep context across turns (falls back to `claude -p -r` if the live session won't
+start). The card also has collapse (▾) and hide (✕) controls.
+
+**Approval green-dot (opt-in):** run `python install_hooks.py --approvals`. A blocking
+`PreToolUse` hook (`pet_approve.py`) on risky tools (Bash/Write/Edit/MCP/WebFetch) raises a
+green dot over the pet; clicking **Allow/Decline** returns the permission decision to Claude
+Code. Waits up to `CLAUDE_PET_APPROVAL_TIMEOUT` sec (default 300) then falls back to the
+normal prompt. Off by default; global hooks mean only the newest prompt shows when multiple
+sessions run at once.
+
+**Skins (optional):** animated GIF mascot packs in `skins/<name>/gif/<state>.gif`
+(192×208) or `CLAUDE_PET_SKINS_DIR`; pick via right-click → Skin. Coral critter is default.
 
 ## Interactions
 left-click = open/focus Claude app · drag = move · double-click = hop ·

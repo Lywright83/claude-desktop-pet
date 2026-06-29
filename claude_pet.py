@@ -1,5 +1,5 @@
 """
-Claude Desktop Pet - a standalone Windows desktop companion.
+Claude Desktop Pet - a standalone desktop companion for Windows.
 
 A small pixel-art critter (Claude coral) that floats on top of everything, reacts to
 what Claude Code is doing (via pet_state.txt, written by Claude Code hooks), and can
@@ -24,6 +24,8 @@ import threading
 import subprocess
 import tkinter as tk
 
+from pet_session import PetSession
+
 # ---------------------------------------------------------------------------
 SCALE = 4
 TRANSPARENT = "#FE00FE"
@@ -38,6 +40,12 @@ CLICK_THRESHOLD = 5
 
 # Notification card: shows Claude's latest response; reply box resumes the chat.
 MESSAGE_FILE = os.path.join(HERE, "pet_message.json")
+
+# Approval green-dot (Codex parity): the PreToolUse hook (pet_approve.py) writes
+# pet_approval.json when the agent is waiting on a tool approval; the pet shows a
+# dot, and the click writes pet_approval_response.txt ("<id> allow|deny").
+APPROVAL_FILE = os.path.join(HERE, "pet_approval.json")
+APPROVAL_RESPONSE_FILE = os.path.join(HERE, "pet_approval_response.txt")
 
 
 def _find_claude_exe():
@@ -63,6 +71,7 @@ CARD_SUB = "#B7B7BE"
 CARD_BORDER = "#3A3A42"
 CARD_W = 300
 COLLAPSE_CHARS = 90
+MSG_MAX_LINES = 4          # max visible message lines before it scrolls
 
 C = {
     "O": "#D97757", "L": "#E8997B", "D": "#A8492B",
@@ -94,6 +103,18 @@ VALID_STATES = (
 )
 THEMES = ("none", "soccer")
 BALL_CELLS = 6
+
+# Skins: animated GIF mascot packs. Each skin is a folder containing
+# gif/<state>.gif (192x208 frames). Point CLAUDE_PET_SKINS_DIR at your packs root.
+SKINS_DIR = os.environ.get(
+    "CLAUDE_PET_SKINS_DIR", os.path.join(HERE, "skins"))
+SKIN_FILE = os.path.join(HERE, "skin.txt")
+SKIN_SUBSAMPLE = 2          # 192px sprite -> 96px on screen
+STATE_GIF = {
+    "idle": "idle", "waiting": "waiting", "running": "running", "review": "review",
+    "waving": "waving", "jumping": "jumping", "failed": "failed",
+    "running-right": "running-right", "running-left": "running-left",
+}
 
 
 # ---------------------------------------------------------------------------
@@ -185,8 +206,11 @@ class NotificationCard:
         self.text = ""
         self.session_id = ""
         self.expanded = False
+        self.collapsed = False
         self.busy = False
         self.visible = False
+        self.session = None          # live PetSession (Door B); lazily started
+        self.session_for = None      # which session_id self.session is bound to
 
         self.win = tk.Toplevel(root)
         self.win.overrideredirect(True)
@@ -199,86 +223,158 @@ class NotificationCard:
         top = tk.Frame(self.frame, bg=CARD_BG)
         top.pack(fill="x", padx=10, pady=(8, 0))
         self.close_btn = tk.Label(top, text="✕", bg=CARD_BG, fg=CARD_SUB,
-                                  cursor="hand2", font=("Segoe UI", 9))
+                                  cursor="hand2", font=("Segoe UI", 11))
         self.close_btn.pack(side="left")
         self.close_btn.bind("<Button-1>", lambda e: self.hide())
+        self.toggle_btn = tk.Label(top, text="▾", bg=CARD_BG, fg=CARD_SUB,
+                                   cursor="hand2", font=("Segoe UI", 11))
+        self.toggle_btn.pack(side="right")
+        self.toggle_btn.bind("<Button-1>", lambda e: self.toggle_collapse())
         self.status = tk.Label(top, text="", bg=CARD_BG, fg="#2ECC71",
                                font=("Segoe UI", 11, "bold"))
-        self.status.pack(side="right")
+        self.status.pack(side="right", padx=(0, 8))
         self.title_lbl = tk.Label(top, text="", bg=CARD_BG, fg=CARD_FG,
                                   font=("Segoe UI", 10, "bold"), anchor="w",
-                                  justify="left", cursor="hand2", wraplength=CARD_W - 70)
+                                  justify="left", cursor="hand2", wraplength=CARD_W - 96)
         self.title_lbl.pack(side="left", padx=(8, 8))
 
-        self.msg_lbl = tk.Label(self.frame, text="", bg=CARD_BG, fg=CARD_SUB,
-                                font=("Segoe UI", 9), anchor="w", justify="left",
-                                wraplength=CARD_W - 24, cursor="hand2")
-        self.msg_lbl.pack(fill="x", padx=12, pady=(2, 6))
+        self.msg_frame = tk.Frame(self.frame, bg=CARD_BG)
+        self.msg_frame.pack(fill="x", padx=12, pady=(2, 6))
+        self.msg_scroll = tk.Scrollbar(self.msg_frame, orient="vertical", width=10)
+        self.msg_scroll.pack(side="right", fill="y")
+        self.msg_text = tk.Text(self.msg_frame, height=MSG_MAX_LINES, width=1,
+                                wrap="word", bg=CARD_BG, fg=CARD_SUB, bd=0,
+                                highlightthickness=0, padx=0, pady=0,
+                                font=("Segoe UI", 9), cursor="arrow",
+                                yscrollcommand=self.msg_scroll.set)
+        self.msg_text.pack(side="left", fill="both", expand=True)
+        self.msg_scroll.config(command=self.msg_text.yview)
+        self.msg_text.bind(
+            "<MouseWheel>",
+            lambda e: (self.msg_text.yview_scroll(int(-e.delta / 120), "units"), "break")[1])
+        self.title_lbl.bind("<Button-1>", self.on_body_click)
 
-        for w in (self.title_lbl, self.msg_lbl):
-            w.bind("<Button-1>", self.on_body_click)
-
-        reply_row = tk.Frame(self.frame, bg=CARD_BG)
-        reply_row.pack(fill="x", padx=10, pady=(0, 9))
-        self.entry = tk.Entry(reply_row, bg="#2A2A31", fg=CARD_FG,
+        self.reply_row = tk.Frame(self.frame, bg=CARD_BG)
+        self.reply_row.pack(fill="x", padx=10, pady=(0, 9))
+        self.entry = tk.Entry(self.reply_row, bg="#2A2A31", fg=CARD_FG,
                               insertbackground=CARD_FG, relief="flat",
                               font=("Segoe UI", 9))
         self.entry.pack(side="left", fill="x", expand=True, ipady=4, padx=(0, 6))
         self.entry.insert(0, "Reply")
         self.entry.bind("<FocusIn>", self._clear_placeholder)
         self.entry.bind("<Return>", lambda e: self.send())
-        self.reply_btn = tk.Label(reply_row, text="Reply", bg="#34343C", fg=CARD_FG,
+        self.reply_btn = tk.Label(self.reply_row, text="Reply", bg="#34343C", fg=CARD_FG,
                                   cursor="hand2", font=("Segoe UI", 9), padx=12, pady=5)
         self.reply_btn.pack(side="right")
         self.reply_btn.bind("<Button-1>", lambda e: self.send())
 
         self.win.withdraw()
+        self._round_corners()
 
     # -- helpers ------------------------------------------------------------
+    def _round_corners(self):
+        """Smooth, rounded corners via the Windows 11 DWM corner preference."""
+        try:
+            from ctypes import windll, byref, c_int
+            self.win.update_idletasks()
+            wid = self.win.winfo_id()
+            parent = windll.user32.GetParent(wid)
+            # DWMWA_WINDOW_CORNER_PREFERENCE = 33, DWMWCP_ROUND = 2
+            for h in (parent, wid):
+                if h:
+                    windll.dwmapi.DwmSetWindowAttribute(h, 33, byref(c_int(2)), 4)
+        except Exception:
+            pass
+
     def _clear_placeholder(self, _e):
         if self.entry.get() == "Reply":
             self.entry.delete(0, "end")
 
-    def _shown_text(self):
-        t = " ".join(self.text.split())
-        if not self.expanded and len(t) > COLLAPSE_CHARS:
-            return t[:COLLAPSE_CHARS].rstrip() + "…"
-        return self.text if self.expanded else t
+    def _set_text(self, txt):
+        self.msg_text.config(state="normal")
+        self.msg_text.delete("1.0", "end")
+        self.msg_text.insert("1.0", (txt or "").strip())
+        self.msg_text.update_idletasks()
+        try:
+            lines = self.msg_text.count("1.0", "end", "displaylines")[0]
+        except Exception:
+            lines = MSG_MAX_LINES
+        self.msg_text.config(height=max(1, min(MSG_MAX_LINES, lines)))
+        self.msg_text.config(state="disabled")
+        self.msg_text.yview_moveto(0.0)
 
     def render(self):
         self.title_lbl.config(text=self.title or "Claude")
-        self.msg_lbl.config(text=self._shown_text())
         self.status.config(text=("⟳" if self.busy else "✓"),
                            fg=("#B7B7BE" if self.busy else "#2ECC71"))
+        self.toggle_btn.config(text=("▸" if self.collapsed else "▾"))
+        if self.collapsed:
+            self.msg_frame.pack_forget()
+            self.reply_row.pack_forget()
+        else:
+            self._set_text(self.text)
+            if not self.msg_frame.winfo_ismapped():
+                self.msg_frame.pack(fill="x", padx=12, pady=(2, 6))
+                self.reply_row.pack(fill="x", padx=10, pady=(0, 9))
+
+    def toggle_collapse(self):
+        self.collapsed = not self.collapsed
+        self.render()
 
     def show(self, title, text, session_id):
+        # A genuinely new conversation arrived -> retire the old live session so
+        # the next reply re-binds to the conversation now on screen.
+        if session_id and session_id != self.session_for:
+            self._close_session()
         self.title, self.text, self.session_id = title, text, session_id
         self.expanded = False
+        self.collapsed = False
         self.busy = False
         self.visible = True
         self.render()
         self.win.deiconify()
         self.win.lift()
 
+    def _close_session(self):
+        if self.session is not None:
+            try:
+                self.session.close()
+            except Exception:
+                pass
+        self.session = None
+        self.session_for = None
+
     def hide(self):
         self.visible = False
         self.win.withdraw()
 
     def on_body_click(self, _e):
-        # expand on first click; a second click opens the app
-        if not self.expanded:
-            self.expanded = True
-            self.render()
-        else:
-            try:
-                subprocess.Popen(["explorer.exe", CLAUDE_APP])
-            except Exception:
-                pass
+        try:
+            subprocess.Popen(["explorer.exe", CLAUDE_APP])
+        except Exception:
+            pass
 
     def place_under(self, x, y):
         sw = self.root.winfo_screenwidth()
         cx = min(max(0, x), sw - CARD_W)
         self.win.geometry(f"{CARD_W}x{self.win.winfo_reqheight()}+{int(cx)}+{int(y)}")
+        self._apply_region()
+
+    def _apply_region(self):
+        """Clip the card to a larger rounded-rect than DWM's default radius."""
+        try:
+            from ctypes import windll
+            h = self.win.winfo_reqheight()
+            if h <= 1 or (CARD_W, h) == getattr(self, "_rgn_size", None):
+                return
+            self._rgn_size = (CARD_W, h)
+            wid = self.win.winfo_id()
+            hwnd = windll.user32.GetParent(wid) or wid
+            r = 22
+            rgn = windll.gdi32.CreateRoundRectRgn(0, 0, CARD_W + 1, h + 1, r, r)
+            windll.user32.SetWindowRgn(hwnd, rgn, True)
+        except Exception:
+            pass
 
     # -- reply --------------------------------------------------------------
     def send(self):
@@ -295,14 +391,30 @@ class NotificationCard:
                          daemon=True).start()
 
     def _run_reply(self, text, session_id):
+        """Live reply over a persistent session (Door B), not a one-shot query.
+
+        The first reply spawns a `claude` streaming child bound to this
+        conversation; later replies reuse it, so context is kept live. Falls
+        back to a one-shot `claude -p -r` only if the live session won't start.
+        """
         try:
-            proc = subprocess.run(
-                [CLAUDE_EXE, "-p", "-r", session_id, text],
-                capture_output=True, text=True, cwd=PROJECT_DIR, timeout=300,
-            )
-            resp = (proc.stdout or "").strip() or (proc.stderr or "").strip() or "(no response)"
-        except Exception as exc:
-            resp = "Reply failed: " + str(exc)
+            if self.session is None or not self.session.alive:
+                self.session = PetSession(CLAUDE_EXE, PROJECT_DIR, resume_id=session_id)
+                self.session.start()
+                self.session_for = session_id
+            resp = self.session.send(text)
+            if resp in ("(session not running)", "(session ended)"):
+                raise RuntimeError(resp)
+        except Exception:
+            # Last-ditch fallback: stateless one-shot resume.
+            try:
+                proc = subprocess.run(
+                    [CLAUDE_EXE, "-p", "-r", session_id, text],
+                    capture_output=True, text=True, cwd=PROJECT_DIR, timeout=300,
+                )
+                resp = (proc.stdout or "").strip() or (proc.stderr or "").strip() or "(no response)"
+            except Exception as exc:
+                resp = "Reply failed: " + str(exc)
         self.root.after(0, lambda: self._reply_done(resp))
 
     def _reply_done(self, resp):
@@ -311,6 +423,178 @@ class NotificationCard:
         self.expanded = False
         self.render()
         self.win.lift()
+
+
+# ---------------------------------------------------------------------------
+class ApprovalCue:
+    """Codex-style approval: a green dot above the pet's head when the agent is
+    waiting on a tool approval. Click the dot -> Allow / Decline popup. The
+    choice is written back so the PreToolUse hook (pet_approve.py) unblocks.
+    """
+
+    DOT = 26                       # dot window size (px)
+
+    def __init__(self, root, on_decide):
+        self.root = root
+        self.on_decide = on_decide       # callback(req_id, "allow"|"deny")
+        self.req_id = None
+        self.tool = ""
+        self.detail = ""
+        self.visible = False
+
+        self.win = tk.Toplevel(root)
+        self.win.overrideredirect(True)
+        self.win.attributes("-topmost", True)
+        self.win.config(bg=TRANSPARENT)
+        try:
+            self.win.attributes("-transparentcolor", TRANSPARENT)
+        except tk.TclError:
+            pass
+        self.canvas = tk.Canvas(self.win, width=self.DOT, height=self.DOT,
+                                bg=TRANSPARENT, highlightthickness=0, bd=0,
+                                cursor="hand2")
+        self.canvas.pack()
+        self.canvas.bind("<Button-1>", lambda e: self.open_popup())
+        self.win.withdraw()
+
+        self.popup = None
+
+    # -- dot ----------------------------------------------------------------
+    def show(self, req_id, tool, detail):
+        self.req_id, self.tool, self.detail = req_id, tool, detail
+        self.visible = True
+        self.win.deiconify()
+        self.win.lift()
+
+    def hide(self):
+        self.visible = False
+        self.req_id = None
+        self._close_popup()
+        self.win.withdraw()
+
+    def place_above(self, cx, head_y):
+        """Center the dot horizontally on cx, sitting just above head_y."""
+        x = int(cx - self.DOT / 2)
+        y = int(head_y - self.DOT - 2)
+        self.win.geometry(f"{self.DOT}x{self.DOT}+{x}+{y}")
+
+    def draw(self, t):
+        """Pulsing green dot so it catches the eye."""
+        self.canvas.delete("all")
+        c = self.DOT / 2.0
+        pulse = (math.sin(t * 0.25) + 1) * 0.5            # 0..1
+        outer = 7 + pulse * 4
+        self.canvas.create_oval(c - outer, c - outer, c + outer, c + outer,
+                                outline="#2ECC71", width=2)
+        self.canvas.create_oval(c - 6, c - 6, c + 6, c + 6,
+                                fill="#2ECC71", outline="#27AE60")
+        # tiny exclamation so it reads as "needs you"
+        self.canvas.create_text(c, c, text="!", fill="#0B3D1E",
+                                font=("Segoe UI", 9, "bold"))
+
+    # -- popup --------------------------------------------------------------
+    def open_popup(self):
+        if not self.visible or self.req_id is None:
+            return
+        self._close_popup()
+        p = tk.Toplevel(self.root)
+        p.overrideredirect(True)
+        p.attributes("-topmost", True)
+        p.configure(bg=CARD_BORDER)
+        frame = tk.Frame(p, bg=CARD_BG, bd=0,
+                         highlightbackground=CARD_BORDER, highlightthickness=1)
+        frame.pack(fill="both", expand=True, padx=1, pady=1)
+        tk.Label(frame, text="Approval needed", bg=CARD_BG, fg="#2ECC71",
+                 font=("Segoe UI", 10, "bold"), anchor="w").pack(
+                     fill="x", padx=12, pady=(10, 0))
+        tk.Label(frame, text=self.tool, bg=CARD_BG, fg=CARD_FG,
+                 font=("Segoe UI", 10, "bold"), anchor="w").pack(
+                     fill="x", padx=12, pady=(4, 0))
+        if self.detail:
+            tk.Label(frame, text=self.detail, bg=CARD_BG, fg=CARD_SUB,
+                     font=("Consolas", 9), anchor="w", justify="left",
+                     wraplength=240).pack(fill="x", padx=12, pady=(2, 6))
+        btns = tk.Frame(frame, bg=CARD_BG)
+        btns.pack(fill="x", padx=12, pady=(2, 11))
+        allow = tk.Label(btns, text="Allow", bg="#2ECC71", fg="#0B3D1E",
+                         cursor="hand2", font=("Segoe UI", 9, "bold"),
+                         padx=16, pady=5)
+        allow.pack(side="left")
+        allow.bind("<Button-1>", lambda e: self.decide("allow"))
+        decline = tk.Label(btns, text="Decline", bg="#34343C", fg=CARD_FG,
+                           cursor="hand2", font=("Segoe UI", 9), padx=14, pady=5)
+        decline.pack(side="right")
+        decline.bind("<Button-1>", lambda e: self.decide("deny"))
+        self.popup = p
+        self._place_popup()
+
+    def _place_popup(self):
+        if not self.popup:
+            return
+        self.popup.update_idletasks()
+        w = self.popup.winfo_reqwidth()
+        h = self.popup.winfo_reqheight()
+        sw = self.root.winfo_screenwidth()
+        dx = self.win.winfo_x()
+        dy = self.win.winfo_y()
+        x = min(max(0, dx + self.DOT // 2 - w // 2), sw - w)
+        y = max(0, dy - h - 4)
+        self.popup.geometry(f"{w}x{h}+{int(x)}+{int(y)}")
+
+    def _close_popup(self):
+        if self.popup is not None:
+            try:
+                self.popup.destroy()
+            except tk.TclError:
+                pass
+            self.popup = None
+
+    def decide(self, decision):
+        rid = self.req_id
+        self.hide()
+        if rid is not None:
+            try:
+                self.on_decide(rid, decision)
+            except Exception:
+                pass
+
+
+# ---------------------------------------------------------------------------
+class Skin:
+    """An animated GIF mascot pack: gif/<state>.gif (192x208 frames)."""
+
+    def __init__(self, root, path):
+        self.root = root
+        self.path = path
+        self.name = os.path.basename(path.rstrip("\\/"))
+        self.gif_dir = os.path.join(path, "gif")
+        self._cache = {}                      # gif-name -> [PhotoImage, ...]
+
+    def _load(self, gif_name):
+        if gif_name in self._cache:
+            return self._cache[gif_name]
+        gif = os.path.join(self.gif_dir, gif_name + ".gif")
+        frames = []
+        if os.path.exists(gif):
+            i = 0
+            while True:
+                try:
+                    img = tk.PhotoImage(file=gif, format="gif -index %d" % i)
+                except tk.TclError:
+                    break
+                if SKIN_SUBSAMPLE > 1:
+                    img = img.subsample(SKIN_SUBSAMPLE)
+                frames.append(img)
+                i += 1
+        self._cache[gif_name] = frames
+        return frames
+
+    def frames(self, state):
+        name = STATE_GIF.get(state, "idle")
+        f = self._load(name)
+        if not f and name != "idle":
+            f = self._load("idle")
+        return f
 
 
 # ---------------------------------------------------------------------------
@@ -325,9 +609,12 @@ class ClaudePet:
         except tk.TclError:
             pass
 
-        self.top_pad = 7 * SCALE
-        self.win_w = (GRID_W + 4) * SCALE
-        self.win_h = (GRID_H + 12) * SCALE
+        self.skin_px = 192 // SKIN_SUBSAMPLE          # on-screen skin size
+        self.top_pad = 8 * SCALE                       # room for status bubble
+        cw = max(GRID_W * SCALE, self.skin_px)
+        ch = max(GRID_H * SCALE, self.skin_px)
+        self.win_w = cw + 6 * SCALE
+        self.win_h = self.top_pad + ch + 10 * SCALE
         self.canvas = tk.Canvas(self.root, width=self.win_w, height=self.win_h,
                                 bg=TRANSPARENT, highlightthickness=0, bd=0)
         self.canvas.pack()
@@ -363,6 +650,21 @@ class ClaudePet:
         self.theme = self.load_theme()
         self.ball = None
         self.card = NotificationCard(self.root)
+        self.skin = None
+        self.load_skin()
+
+        # Approval green-dot (Codex parity).
+        self.approval = ApprovalCue(self.root, self.write_approval_response)
+        self.approval_poll = 0
+        self._handled_approval_id = None
+        try:
+            self.approval_mtime = os.path.getmtime(APPROVAL_FILE)
+        except OSError:
+            self.approval_mtime = None
+        try:
+            os.remove(APPROVAL_RESPONSE_FILE)     # drop any stale click from a past run
+        except OSError:
+            pass
 
         self.canvas.bind("<ButtonPress-1>", self.on_press)
         self.canvas.bind("<B1-Motion>", self.on_drag)
@@ -378,6 +680,11 @@ class ClaudePet:
         theme_menu.add_command(label="Soccer  (FIFA) ⚽", command=lambda: self.set_theme("soccer"))
         theme_menu.add_command(label="None (turn theme off)", command=lambda: self.set_theme("none"))
         self.menu.add_cascade(label="Theme", menu=theme_menu)
+        skin_menu = tk.Menu(self.menu, tearoff=0)
+        skin_menu.add_command(label="None (built-in coral)", command=lambda: self.set_skin("none"))
+        for sk in self.discover_skins():
+            skin_menu.add_command(label=sk, command=lambda v=sk: self.set_skin(v))
+        self.menu.add_cascade(label="Skin", menu=skin_menu)
         preview = tk.Menu(self.menu, tearoff=0)
         for s in ("idle", "waiting", "running", "review", "waving",
                   "jumping", "running-right", "running-left", "failed"):
@@ -400,7 +707,44 @@ class ClaudePet:
         self.root.geometry(f"{self.win_w}x{self.win_h}+{int(self.x)}+{int(self.y)}")
 
     def foot_line(self):
-        return self.y + self.top_pad + FOOT_ROW * SCALE
+        sprite_h = self.skin_px if self.skin is not None else FOOT_ROW * SCALE
+        return self.y + self.top_pad + sprite_h
+
+    # -- skins --------------------------------------------------------------
+    def discover_skins(self):
+        found = []
+        try:
+            for d in sorted(os.listdir(SKINS_DIR)):
+                if os.path.isdir(os.path.join(SKINS_DIR, d, "gif")):
+                    found.append(d)
+        except OSError:
+            pass
+        return found
+
+    def set_skin(self, name):
+        if name == "none":
+            self.skin = None
+        else:
+            path = os.path.join(SKINS_DIR, name)
+            if not os.path.isdir(os.path.join(path, "gif")):
+                return
+            self.skin = Skin(self.root, path)
+        try:
+            with open(SKIN_FILE, "w", encoding="utf-8") as fh:
+                fh.write(name)
+        except OSError:
+            pass
+
+    def load_skin(self):
+        try:
+            with open(SKIN_FILE, "r", encoding="utf-8") as fh:
+                name = fh.read().strip()
+        except OSError:
+            return
+        if name and name != "none":
+            path = os.path.join(SKINS_DIR, name)
+            if os.path.isdir(os.path.join(path, "gif")):
+                self.skin = Skin(self.root, path)
 
     def center(self):
         sw, sh = self.root.winfo_screenwidth(), self.root.winfo_screenheight()
@@ -557,6 +901,7 @@ class ClaudePet:
         self.t += 1
         self.poll_state_file()
         self.poll_message_file()
+        self.poll_approval_file()
         if self.kick_cd > 0:
             self.kick_cd -= 1
 
@@ -591,6 +936,13 @@ class ClaudePet:
         if self.card.visible:
             self.position_card()
 
+        if self.approval.visible:
+            self.approval.place_above(self.x + self.win_w / 2.0,
+                                      self.y + self.top_pad)
+            self.approval.draw(self.t)
+            if self.approval.popup is not None:
+                self.approval._place_popup()
+
         self.draw()
         self.root.after(110, self.loop)
 
@@ -602,6 +954,40 @@ class ClaudePet:
         if cy + ch > sh - 40:                 # not enough room below -> go above
             cy = self.y - ch + 10
         self.card.place_under(cx, cy)
+
+    def poll_approval_file(self):
+        self.approval_poll += 1
+        if self.approval_poll < 4:           # ~every 0.4s, snappier than the card
+            return
+        self.approval_poll = 0
+        try:
+            mtime = os.path.getmtime(APPROVAL_FILE)
+        except OSError:
+            if self.approval.visible:
+                self.approval.hide()
+            return
+        if mtime == self.approval_mtime and not self.approval.visible:
+            return
+        self.approval_mtime = mtime
+        try:
+            with open(APPROVAL_FILE, "r", encoding="utf-8") as fh:
+                a = json.load(fh)
+        except (OSError, ValueError):
+            return
+        if a.get("pending") and a.get("id"):
+            if a["id"] != self._handled_approval_id:
+                self._handled_approval_id = a["id"]
+                self.approval.show(a["id"], a.get("tool", "Tool"), a.get("detail", ""))
+        else:
+            if self.approval.visible:
+                self.approval.hide()
+
+    def write_approval_response(self, req_id, decision):
+        try:
+            with open(APPROVAL_RESPONSE_FILE, "w", encoding="utf-8") as fh:
+                fh.write("%s %s" % (req_id, decision))
+        except OSError:
+            pass
 
     def poll_message_file(self):
         self.msg_poll += 1
@@ -685,9 +1071,27 @@ class ClaudePet:
             pass
 
     # -- render -------------------------------------------------------------
+    def draw_skin(self, fr):
+        frames = self.skin.frames(self.state)
+        if not frames:
+            self.skin = None          # bad/empty skin -> fall back to built-in
+            return False
+        img = frames[(self.t // 3) % len(frames)]
+        self._skin_ref = img          # keep a reference so it isn't GC'd
+        cx = self.win_w // 2 + fr["shake"] * SCALE
+        cy = self.top_pad + img.height() // 2 + fr["bob"] * SCALE
+        self.canvas.create_image(cx, cy, image=img)
+        if fr["bubble"]:
+            self.canvas.create_text(cx, self.top_pad - SCALE, text=fr["bubble"][0],
+                                    fill=fr["bubble"][1],
+                                    font=("Segoe UI", max(9, SCALE * 3), "bold"))
+        return True
+
     def draw(self):
         self.canvas.delete("all")
         fr = self.frame()
+        if self.skin is not None and self.draw_skin(fr):
+            return
         ox = (self.win_w - GRID_W * SCALE) // 2 + fr["shake"] * SCALE
         oy = self.top_pad + fr["bob"] * SCALE
         self.draw_legs(ox, oy, fr["legs"], drop=fr["drop"])
