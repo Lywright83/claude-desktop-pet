@@ -52,9 +52,12 @@ start). The card also has collapse (▾) and hide (✕) controls.
 **Approval green-dot (opt-in):** run `python install_hooks.py --approvals`. A blocking
 `PreToolUse` hook (`pet_approve.py`) on risky tools (Bash/Write/Edit/MCP/WebFetch) raises a
 green dot over the pet; clicking **Allow/Decline** returns the permission decision to Claude
-Code. Waits up to `CLAUDE_PET_APPROVAL_TIMEOUT` sec (default 300) then falls back to the
-normal prompt. Off by default; global hooks mean only the newest prompt shows when multiple
-sessions run at once.
+Code. Requests are **queued** (per-session `pet_approvals/<id>.req`): the dot shows a count
+when several are pending and the pet self-cleans orphans from sessions that died. Waits up to
+`CLAUDE_PET_APPROVAL_TIMEOUT` sec (default 1800) then falls back to the normal prompt. Off by
+default. The installer wires it **globally** — on a busy multi-agent machine, instead drop
+the same `PreToolUse` block into a single project's `.claude/settings.json` so only the chats
+you actively drive raise the dot (avoids a fleet-wide flood).
 
 **Skins (optional):** animated GIF mascot packs in `skins/<name>/gif/<state>.gif`
 (192×208) or `CLAUDE_PET_SKINS_DIR`; pick via right-click → Skin. Coral critter is default.

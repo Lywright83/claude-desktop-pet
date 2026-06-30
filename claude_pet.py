@@ -19,6 +19,7 @@ Run:  python claude_pet.py     (pure standard library, no install)
 import os
 import json
 import math
+import time
 import random
 import threading
 import subprocess
@@ -41,11 +42,15 @@ CLICK_THRESHOLD = 5
 # Notification card: shows Claude's latest response; reply box resumes the chat.
 MESSAGE_FILE = os.path.join(HERE, "pet_message.json")
 
-# Approval green-dot (Codex parity): the PreToolUse hook (pet_approve.py) writes
-# pet_approval.json when the agent is waiting on a tool approval; the pet shows a
-# dot, and the click writes pet_approval_response.txt ("<id> allow|deny").
-APPROVAL_FILE = os.path.join(HERE, "pet_approval.json")
-APPROVAL_RESPONSE_FILE = os.path.join(HERE, "pet_approval_response.txt")
+# Approval green-dot (Codex parity), QUEUED: each PreToolUse hook (pet_approve.py)
+# from ANY session drops its own pet_approvals/<id>.req; the pet shows ONE dot
+# (with a count badge if several are pending) and the click writes
+# pet_approvals/<id>.resp ("allow"/"deny"). One pet handles the whole fleet.
+APPROVAL_DIR = os.path.join(HERE, "pet_approvals")
+# A .req older than this was abandoned by a hook that died/timed out (the live
+# hook removes its own request well before this) -> the pet cleans it so an
+# orphan can't leave a dot stuck on screen forever.
+STALE_REQ_SECS = 2100
 
 
 def _find_claude_exe():
@@ -427,20 +432,22 @@ class NotificationCard:
 
 # ---------------------------------------------------------------------------
 class ApprovalCue:
-    """Codex-style approval: a green dot above the pet's head when the agent is
-    waiting on a tool approval. Click the dot -> Allow / Decline popup. The
-    choice is written back so the PreToolUse hook (pet_approve.py) unblocks.
+    """Codex-style approval, QUEUED: one green dot above the pet's head whenever
+    one or more agents are waiting on a tool approval (a badge shows the count).
+    Click -> Allow/Decline popup for the oldest pending request; decide it and
+    the next takes its place. One pet handles the whole multi-agent fleet, so
+    you never miss an approval and never get a swarm of pop-ups.
     """
 
-    DOT = 26                       # dot window size (px)
+    DOT = 28                       # dot window size (px)
 
     def __init__(self, root, on_decide):
         self.root = root
         self.on_decide = on_decide       # callback(req_id, "allow"|"deny")
-        self.req_id = None
-        self.tool = ""
-        self.detail = ""
+        self.items = []                  # [{id, tool, detail, ts}], oldest first
         self.visible = False
+        self.popup = None
+        self._shown_id = None            # id currently in the popup
 
         self.win = tk.Toplevel(root)
         self.win.overrideredirect(True)
@@ -457,46 +464,59 @@ class ApprovalCue:
         self.canvas.bind("<Button-1>", lambda e: self.open_popup())
         self.win.withdraw()
 
-        self.popup = None
-
-    # -- dot ----------------------------------------------------------------
-    def show(self, req_id, tool, detail):
-        self.req_id, self.tool, self.detail = req_id, tool, detail
-        self.visible = True
-        self.win.deiconify()
-        self.win.lift()
+    # -- queue --------------------------------------------------------------
+    def update(self, items):
+        """items: pending request dicts (oldest first), from pet_approvals/*.req."""
+        self.items = items
+        if items:
+            if not self.visible:
+                self.visible = True
+                self.win.deiconify()
+                self.win.lift()
+            ids = [i["id"] for i in items]
+            if self.popup is not None and self._shown_id not in ids:
+                self._refresh_popup()        # the shown one got handled elsewhere
+        elif self.visible:
+            self.hide()
 
     def hide(self):
         self.visible = False
-        self.req_id = None
         self._close_popup()
         self.win.withdraw()
 
     def place_above(self, cx, head_y):
-        """Center the dot horizontally on cx, sitting just above head_y."""
         x = int(cx - self.DOT / 2)
         y = int(head_y - self.DOT - 2)
         self.win.geometry(f"{self.DOT}x{self.DOT}+{x}+{y}")
 
     def draw(self, t):
-        """Pulsing green dot so it catches the eye."""
+        """Pulsing green dot; shows a count when several approvals are queued."""
         self.canvas.delete("all")
         c = self.DOT / 2.0
-        pulse = (math.sin(t * 0.25) + 1) * 0.5            # 0..1
-        outer = 7 + pulse * 4
+        pulse = (math.sin(t * 0.25) + 1) * 0.5
+        outer = 8 + pulse * 4
         self.canvas.create_oval(c - outer, c - outer, c + outer, c + outer,
                                 outline="#2ECC71", width=2)
-        self.canvas.create_oval(c - 6, c - 6, c + 6, c + 6,
+        self.canvas.create_oval(c - 7, c - 7, c + 7, c + 7,
                                 fill="#2ECC71", outline="#27AE60")
-        # tiny exclamation so it reads as "needs you"
-        self.canvas.create_text(c, c, text="!", fill="#0B3D1E",
-                                font=("Segoe UI", 9, "bold"))
+        n = len(self.items)
+        self.canvas.create_text(c, c, text=(str(n) if n > 1 else "!"),
+                                fill="#0B3D1E", font=("Segoe UI", 9, "bold"))
 
     # -- popup --------------------------------------------------------------
     def open_popup(self):
-        if not self.visible or self.req_id is None:
+        if not self.items:
             return
+        self._refresh_popup()
+
+    def _refresh_popup(self):
         self._close_popup()
+        if self.items:
+            self._build_popup(self.items[0])
+
+    def _build_popup(self, item):
+        self._shown_id = item["id"]
+        more = len(self.items) - 1
         p = tk.Toplevel(self.root)
         p.overrideredirect(True)
         p.attributes("-topmost", True)
@@ -504,14 +524,15 @@ class ApprovalCue:
         frame = tk.Frame(p, bg=CARD_BG, bd=0,
                          highlightbackground=CARD_BORDER, highlightthickness=1)
         frame.pack(fill="both", expand=True, padx=1, pady=1)
-        tk.Label(frame, text="Approval needed", bg=CARD_BG, fg="#2ECC71",
+        head = "Approval needed" + ((" (+%d more)" % more) if more > 0 else "")
+        tk.Label(frame, text=head, bg=CARD_BG, fg="#2ECC71",
                  font=("Segoe UI", 10, "bold"), anchor="w").pack(
                      fill="x", padx=12, pady=(10, 0))
-        tk.Label(frame, text=self.tool, bg=CARD_BG, fg=CARD_FG,
+        tk.Label(frame, text=item.get("tool", "Tool"), bg=CARD_BG, fg=CARD_FG,
                  font=("Segoe UI", 10, "bold"), anchor="w").pack(
                      fill="x", padx=12, pady=(4, 0))
-        if self.detail:
-            tk.Label(frame, text=self.detail, bg=CARD_BG, fg=CARD_SUB,
+        if item.get("detail"):
+            tk.Label(frame, text=item["detail"], bg=CARD_BG, fg=CARD_SUB,
                      font=("Consolas", 9), anchor="w", justify="left",
                      wraplength=240).pack(fill="x", padx=12, pady=(2, 6))
         btns = tk.Frame(frame, bg=CARD_BG)
@@ -548,15 +569,20 @@ class ApprovalCue:
             except tk.TclError:
                 pass
             self.popup = None
+        self._shown_id = None
 
     def decide(self, decision):
-        rid = self.req_id
-        self.hide()
+        rid = self._shown_id
         if rid is not None:
+            self.items = [i for i in self.items if i["id"] != rid]
             try:
                 self.on_decide(rid, decision)
             except Exception:
                 pass
+        if self.items:
+            self._refresh_popup()
+        else:
+            self.hide()
 
 
 # ---------------------------------------------------------------------------
@@ -653,16 +679,14 @@ class ClaudePet:
         self.skin = None
         self.load_skin()
 
-        # Approval green-dot (Codex parity).
+        # Approval green-dot (Codex parity), queued across all sessions.
         self.approval = ApprovalCue(self.root, self.write_approval_response)
         self.approval_poll = 0
-        self._handled_approval_id = None
         try:
-            self.approval_mtime = os.path.getmtime(APPROVAL_FILE)
-        except OSError:
-            self.approval_mtime = None
-        try:
-            os.remove(APPROVAL_RESPONSE_FILE)     # drop any stale click from a past run
+            os.makedirs(APPROVAL_DIR, exist_ok=True)
+            for f in os.listdir(APPROVAL_DIR):    # drop stale responses from a past run
+                if f.endswith(".resp"):
+                    os.remove(os.path.join(APPROVAL_DIR, f))
         except OSError:
             pass
 
@@ -901,7 +925,7 @@ class ClaudePet:
         self.t += 1
         self.poll_state_file()
         self.poll_message_file()
-        self.poll_approval_file()
+        self.poll_approvals()
         if self.kick_cd > 0:
             self.kick_cd -= 1
 
@@ -955,37 +979,51 @@ class ClaudePet:
             cy = self.y - ch + 10
         self.card.place_under(cx, cy)
 
-    def poll_approval_file(self):
+    def poll_approvals(self):
         self.approval_poll += 1
         if self.approval_poll < 4:           # ~every 0.4s, snappier than the card
             return
         self.approval_poll = 0
+        items = []
         try:
-            mtime = os.path.getmtime(APPROVAL_FILE)
+            names = os.listdir(APPROVAL_DIR)
         except OSError:
-            if self.approval.visible:
-                self.approval.hide()
-            return
-        if mtime == self.approval_mtime and not self.approval.visible:
-            return
-        self.approval_mtime = mtime
-        try:
-            with open(APPROVAL_FILE, "r", encoding="utf-8") as fh:
-                a = json.load(fh)
-        except (OSError, ValueError):
-            return
-        if a.get("pending") and a.get("id"):
-            if a["id"] != self._handled_approval_id:
-                self._handled_approval_id = a["id"]
-                self.approval.show(a["id"], a.get("tool", "Tool"), a.get("detail", ""))
-        else:
-            if self.approval.visible:
-                self.approval.hide()
+            names = []
+        now = time.time()
+        live = set()
+        for n in names:
+            if not n.endswith(".req"):
+                continue
+            path = os.path.join(APPROVAL_DIR, n)
+            try:
+                if now - os.path.getmtime(path) > STALE_REQ_SECS:
+                    os.remove(path)               # abandoned by a dead hook
+                    continue
+                with open(path, "r", encoding="utf-8") as fh:
+                    items.append(json.load(fh))
+                live.add(n[:-4])
+            except (OSError, ValueError):
+                pass
+        for n in names:                           # sweep orphan responses
+            if n.endswith(".resp") and n[:-5] not in live:
+                try:
+                    os.remove(os.path.join(APPROVAL_DIR, n))
+                except OSError:
+                    pass
+        items.sort(key=lambda d: d.get("ts", 0))
+        self.approval.update(items)
 
     def write_approval_response(self, req_id, decision):
         try:
-            with open(APPROVAL_RESPONSE_FILE, "w", encoding="utf-8") as fh:
-                fh.write("%s %s" % (req_id, decision))
+            with open(os.path.join(APPROVAL_DIR, req_id + ".resp"), "w",
+                      encoding="utf-8") as fh:
+                fh.write(decision)
+        except OSError:
+            pass
+        # Remove the request ourselves so the dot clears immediately even if the
+        # originating hook process already died (orphan) and won't clean up.
+        try:
+            os.remove(os.path.join(APPROVAL_DIR, req_id + ".req"))
         except OSError:
             pass
 

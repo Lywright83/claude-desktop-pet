@@ -75,11 +75,16 @@ python install_hooks.py --approvals
 
 When Claude is about to use a risky tool (Bash / Write / Edit / MCP / WebFetch), a green dot
 appears above the pet. Click it → **Allow / Decline** → the choice is sent straight back to
-Claude Code as the permission decision. It waits for your click up to
-`CLAUDE_PET_APPROVAL_TIMEOUT` seconds (default **300**), then falls back to the normal
-terminal prompt so the agent never hangs. **Note:** the gate is per-machine (global hooks),
-so if you run several Claude Code sessions at once, only the most recent prompt shows on the
-pet — keep the timeout modest unless you run a single interactive session.
+Claude Code as the permission decision. Requests are **queued** (each session writes its own
+file), so if several are pending the dot shows a **count** and you clear them one at a time;
+orphaned requests from a session that died self-clean. It waits up to
+`CLAUDE_PET_APPROVAL_TIMEOUT` seconds (default **1800**) then falls back to the normal
+terminal prompt, so the agent never hangs.
+
+> **Scope it to where you work.** `install_hooks.py --approvals` wires this into your
+> **global** `~/.claude/settings.json`, which gates *every* Claude Code session. If you run
+> many agents at once, that floods the pet — instead put the same `PreToolUse` block in a
+> single project's `.claude/settings.json` so only the chats you actively drive raise the dot.
 
 ## Skins
 Drop animated GIF mascot packs in `skins/<name>/gif/<state>.gif` (192×208 frames), or point

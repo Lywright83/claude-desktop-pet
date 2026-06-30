@@ -46,7 +46,7 @@ def main():
     if approvals:
         pre.append({
             "matcher": "Bash|Write|Edit|MultiEdit|NotebookEdit|WebFetch|mcp__.*",
-            "hooks": [cmd("pet_approve.py", timeout=600)],
+            "hooks": [cmd("pet_approve.py", timeout=1920)],   # > MAX_WAIT (1800s)
         })
     pre.append({"matcher": "*", "hooks": [cmd("set_pet_state.py", "running")]})
 

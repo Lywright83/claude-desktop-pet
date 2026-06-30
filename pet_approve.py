@@ -1,21 +1,22 @@
 """
-PreToolUse approval hook for the Claude Pet (Codex-parity green dot).
+PreToolUse approval hook for the Claude Pet (Codex-parity green dot) - QUEUED.
 
 Claude Code runs this BEFORE approval-worthy tools (scoped in settings.json to
-Bash/Write/Edit/MultiEdit/NotebookEdit/WebFetch/mcp__*). It writes
-pet_approval.json so the pet raises a green dot above its head, then BLOCKS
-waiting for the click written to pet_approval_response.txt as "<id> allow|deny".
+Bash/Write/Edit/MultiEdit/NotebookEdit/WebFetch/mcp__*). Each invocation - from
+ANY concurrent Claude Code session - drops its OWN request file in
+pet_approvals/<id>.req, so many agents can be gated at once and funnel through
+the SINGLE pet (one dot with a count badge, decided one at a time). No shared
+file, so no write races.
 
-Per the CEO: NO timeout - the agent waits until you decide. The only ceiling is
-Claude Code's own per-hook `timeout` in settings.json (set high there); if that
-fires, this hook returns nothing and Claude falls back to the normal prompt, so
-the agent never hangs permanently and nothing is auto-approved.
+It then BLOCKS until the pet writes pet_approvals/<id>.resp ("allow"/"deny").
+Finite ceiling CLAUDE_PET_APPROVAL_TIMEOUT (default 1800s = 30 min): if it
+elapses, the hook returns nothing and Claude falls back to its normal prompt, so
+the agent never hangs and nothing is auto-approved.
 
-Only gates in normal interactive ("default") permission mode. In
-acceptEdits / bypassPermissions / plan / etc. it stays out of the way (exit 0,
-no output -> Claude's normal flow), matching what you'd expect from those modes.
+Only gates in normal interactive ("default") permission mode; acceptEdits /
+bypassPermissions / plan / etc. pass straight through (exit 0, no output).
 
-stdin  (from Claude Code): {tool_name, tool_input, permission_mode, ...}
+stdin  (Claude Code): {tool_name, tool_input, permission_mode, ...}
 stdout (decision):
   {"hookSpecificOutput":{"hookEventName":"PreToolUse",
                          "permissionDecision":"allow"|"deny",
@@ -28,22 +29,15 @@ import time
 import uuid
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-REQ = os.path.join(HERE, "pet_approval.json")
-RESP = os.path.join(HERE, "pet_approval_response.txt")
+APPROVAL_DIR = os.path.join(HERE, "pet_approvals")
 STATE = os.path.join(HERE, "pet_state.txt")
 
 POLL = 0.25
-# How long to wait for the click before falling through to Claude Code's normal
-# prompt (seconds). Safe default of 5 min so a forgotten click never deadlocks
-# the agent -- raise it (or set very high) if you want "wait indefinitely".
-# IMPORTANT: with multiple concurrent Claude Code sessions sharing one pet, a
-# long/disabled timeout can stall sessions whose request is superseded; keep it
-# modest unless you run a single interactive session.
-MAX_WAIT = int(os.environ.get("CLAUDE_PET_APPROVAL_TIMEOUT", "300"))
+# Finite wait for the click before falling back to the normal prompt (seconds).
+MAX_WAIT = int(os.environ.get("CLAUDE_PET_APPROVAL_TIMEOUT", "1800"))
 
 
 def _detail(tool_input):
-    """A short, human-readable summary of what the tool wants to do."""
     if not isinstance(tool_input, dict):
         return ""
     for k in ("command", "file_path", "path", "url", "pattern", "query"):
@@ -72,66 +66,55 @@ def main():
     except Exception:
         data = {}
 
-    # Only intercept normal interactive mode; let other modes run untouched.
-    mode = (data.get("permission_mode") or "default").lower()
-    if mode != "default":
+    if (data.get("permission_mode") or "default").lower() != "default":
         return 0
 
     tool = data.get("tool_name", "Tool")
     detail = _detail(data.get("tool_input"))
     rid = uuid.uuid4().hex
+    try:
+        os.makedirs(APPROVAL_DIR, exist_ok=True)
+    except OSError:
+        return 0          # can't reach the pet -> normal prompt
+    req = os.path.join(APPROVAL_DIR, rid + ".req")
+    resp = os.path.join(APPROVAL_DIR, rid + ".resp")
 
-    # Clear any stale click, raise the dot.
     try:
-        if os.path.exists(RESP):
-            os.remove(RESP)
+        with open(req, "w", encoding="utf-8") as fh:
+            json.dump({"id": rid, "tool": tool, "detail": detail,
+                       "ts": time.time()}, fh)
     except OSError:
-        pass
-    try:
-        with open(REQ, "w", encoding="utf-8") as fh:
-            json.dump({"id": rid, "pending": True, "tool": tool,
-                       "detail": detail, "ts": time.time()}, fh)
-    except OSError:
-        return 0          # can't reach the pet -> fall through to normal prompt
+        return 0
     try:
         with open(STATE, "w", encoding="utf-8") as fh:
             fh.write("waiting")
     except OSError:
         pass
 
-    # Block until the pet writes our decision (or the hook timeout kills us).
     decision = None
     waited = 0.0
     while waited < MAX_WAIT:
         try:
-            with open(RESP, "r", encoding="utf-8") as fh:
-                line = fh.read().strip()
+            with open(resp, "r", encoding="utf-8") as fh:
+                decision = fh.read().strip().lower()
+            if decision:
+                break
         except OSError:
-            line = ""
-        if line.startswith(rid):
-            parts = line.split()
-            decision = parts[1] if len(parts) > 1 else "deny"
-            break
+            pass
         time.sleep(POLL)
         waited += POLL
 
-    # Drop the dot.
-    try:
-        with open(REQ, "w", encoding="utf-8") as fh:
-            json.dump({"id": rid, "pending": False, "ts": time.time()}, fh)
-    except OSError:
-        pass
-    try:
-        if os.path.exists(RESP):
-            os.remove(RESP)
-    except OSError:
-        pass
+    for f in (req, resp):
+        try:
+            os.remove(f)
+        except OSError:
+            pass
 
     if decision == "allow":
         _emit("allow", "Approved via Claude Pet")
     elif decision == "deny":
         _emit("deny", "Declined via Claude Pet")
-    # else: hit the ceiling -> no output, Claude shows its normal prompt
+    # else: timed out -> normal prompt
     return 0
 
 
